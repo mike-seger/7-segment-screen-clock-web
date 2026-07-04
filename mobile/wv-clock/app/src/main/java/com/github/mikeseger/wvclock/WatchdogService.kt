@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -112,6 +113,22 @@ class WatchdogService : Service() {
                 val launch = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 }
+
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val wakeLock = pm.newWakeLock(
+                    PowerManager.FULL_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "WvClock:WatchdogWake"
+                )
+
+                try {
+                    wakeLock.acquire(10_000L)
+                    Log.w(TAG, "WatchdogService: wake lock acquired before relaunch")
+                } catch (e: Exception) {
+                    Log.e(TAG, "WatchdogService: failed to acquire wake lock", e)
+                }
+
                 startActivity(launch)
                 Log.w(TAG, "WatchdogService: startActivity(MainActivity) via overlay BAL exemption")
             } catch (e: Exception) {
