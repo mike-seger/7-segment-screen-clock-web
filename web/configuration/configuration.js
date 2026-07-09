@@ -329,6 +329,53 @@ function initConfiguration() {
         }, 120);
     }
 
+    // On page load, hydrate `state.batterySettings` from the on-device server
+    // instead of blindly POSTing whatever this browser has in localStorage.
+    // Rationale: `/api/battery-automation/config` is per-device (the tablet's
+    // own automation config). A remote browser's localStorage is empty for the
+    // target's origin, so a blind POST from a remote tab silently disables
+    // the tablet's automation. We only POST from load if the server has no
+    // persisted config AND this browser does — that covers first-time setup.
+    async function hydrateBatteryAutomationConfigFromServer() {
+        let serverHas = false;
+        let serverSettings = null;
+        try {
+            const resp = await fetch("/api/battery-automation/config", { cache: "no-store" });
+            if (resp.ok) {
+                const data = await resp.json();
+                if (data && data.ok && data.settings) {
+                    serverSettings = data.settings;
+                    serverHas = !!data.hasPersistedConfig;
+                }
+            }
+        } catch (_) {
+            // Server may not expose GET (older build); leave local state alone.
+            return;
+        }
+
+        if (serverHas && serverSettings) {
+            state.batterySettings = {
+                enabled: !!serverSettings.enabled,
+                switchIp: String(serverSettings.switchIp || "").trim(),
+                thresholdOffPct: clampBatteryThreshold(serverSettings.thresholdOffPct, 85),
+                thresholdOnPct: clampBatteryThreshold(serverSettings.thresholdOnPct, 40)
+            };
+            normalizeBatterySettingsState();
+            try { saveCurrentState(); } catch (_) {}
+            try { initFormFromState(); } catch (_) {}
+            try { applyState(); } catch (_) {}
+            return;
+        }
+
+        // Server has no config but this browser has a real (non-default)
+        // configured host — push it up once as first-time provisioning.
+        const local = state && state.batterySettings ? state.batterySettings : null;
+        const localConfigured = local && String(local.switchIp || "").trim() !== "";
+        if (localConfigured) {
+            scheduleBatteryAutomationConfigSync();
+        }
+    }
+
     function isBatteryAutomationEnabled() {
         return !!(state.batterySettings && state.batterySettings.enabled);
     }
@@ -2141,7 +2188,7 @@ function initConfiguration() {
     populateProfileSelect();
     applyState();
     saveCurrentState();
-    scheduleBatteryAutomationConfigSync();
+    hydrateBatteryAutomationConfigFromServer();
 
     if (window.PresenceService && typeof window.PresenceService.init === "function") {
         window.PresenceService.init(state.presenceSettings || {});

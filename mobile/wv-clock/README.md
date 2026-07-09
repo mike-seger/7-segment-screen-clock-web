@@ -163,6 +163,81 @@ The same `icon.svg` is referenced as the favicon from
 [web/index.html](../../web/index.html) and
 [web/index-embedded.html](../../web/index-embedded.html).
 
+## Battery-switch automation & Tasmota commands
+
+The app can drive a Tasmota-flashed smart switch (e.g. Sonoff S26, S31) to
+throttle charging. The switch host (IP or DNS name) and the ON / OFF
+thresholds are configured in the Settings panel → *Battery Automation*.
+
+All commands the app issues are plain HTTP GETs to the switch:
+
+```
+GET http://<switch-host>/cm?cmnd=<url-encoded-command>
+```
+
+### Commands the app sends
+
+| When                              | Command                                | Meaning                                                    |
+| --------------------------------- | -------------------------------------- | ---------------------------------------------------------- |
+| Every 60 s while target is `OFF`  | `Backlog Power1 0; RuleTimer1 900`     | Turn off Power1 **and** reset the 900 s safety countdown.  |
+| Once, when target switches to `ON`| `Power`                                | Query current relay state before deciding to command.      |
+| Once, when target is `ON` and switch is not already ON | `Power On`        | Turn Power1 on.                                            |
+| Manual switch button in UI        | `Power On` / `Power Off`               | Immediate one-shot toggle.                                 |
+
+`Backlog Power1 0; RuleTimer1 900` is a **heartbeat**: as long as the tablet
+keeps sending it (every 60 s), Power1 stays off. The moment the tablet stops
+sending it — Wi-Fi loss, app crash, tablet reboot, OS shutdown — the safety
+timer runs out and the switch turns itself back on. That safety net requires
+a one-time rule set on each Tasmota switch (see below).
+
+### One-time Tasmota setup (dead-man's-switch)
+
+Paste both lines into the switch's web-UI **Console** (Configuration →
+Console) — **not** the Timers page:
+
+```
+Rule1 ON Rules#Timer=1 DO Power1 1 ENDON
+Rule1 1
+```
+
+- Line 1 defines the rule: "when `RuleTimer1` counts down to 0, turn Power1
+  on".
+- Line 2 enables it. `Rule1` (with no argument) should reply
+  `"State":"ON"`.
+- The rule is stored in flash and survives switch reboots.
+
+Choose the safety-timeout value in `Backlog Power1 0; RuleTimer1 <sec>` as
+roughly `2 × automation interval` with margin. The app uses **900 s**
+(15 min); with the 60 s tick that tolerates up to ~14 consecutive missed
+heartbeats before the switch fails safe.
+
+### Useful diagnostic commands (paste into the Tasmota Console)
+
+| Command                    | Purpose                                                    |
+| -------------------------- | ---------------------------------------------------------- |
+| `Rule1`                    | Show the rule text and whether it is `active`.             |
+| `RuleTimer1`               | Show the current countdown value in seconds (0 = disarmed).|
+| `Power`                    | Query the current relay state (`ON` / `OFF`).              |
+| `Power1 0` / `Power1 1`    | Manually force the relay off / on.                         |
+| `Status 0`                 | Full firmware / network / uptime dump.                     |
+| `RuleTimer1 30`            | Manually arm the safety timer for 30 s (test the rule).    |
+
+To smoke-test the safety net end-to-end without waiting 15 min: from the
+tablet, ensure the switch is currently OFF, then either kill the app
+(`adb shell am force-stop com.github.mikeseger.wvclock`) or unplug the
+tablet's Wi-Fi. Within `RuleTimer1` seconds the switch console should log
+`RSL: POWER = ON`.
+
+### Where this lives in the code
+
+- Command wire-up: `tasmotaCommand()` in
+  [ClockServer.kt](app/src/main/java/com/github/mikeseger/wvclock/ClockServer.kt).
+- Automation loop (heartbeat OFF + one-shot ON):
+  `evaluateBatteryAutomation()` in the same file, running every 60 s.
+- Persistent diagnostic log covering every command, every switch query, and
+  every network / power-save transition: `GET /api/automation-log`, pulled
+  locally via [`desktop/scripts/pull-clock-automation-log.sh`](../../desktop/scripts/pull-clock-automation-log.sh).
+
 ## Caveats
 
 - The embedded HTTP server is intended for use on a trusted local network. It

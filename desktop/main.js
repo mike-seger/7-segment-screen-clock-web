@@ -783,6 +783,16 @@ expressApp.post('/api/battery-automation/config', (req, res) => {
   }
 });
 
+expressApp.get('/api/battery-automation/config', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const settings = getBatterySettingsFromState();
+  res.json({
+    ok: true,
+    hasPersistedConfig: hasPersistedBatterySettingsInState(),
+    settings
+  });
+});
+
 expressApp.post('/api/battery/sample', (req, res) => {
   sampleSelfBattery(Date.now(), true);
   res.json({ ok: true, points: batteryHistory.length });
