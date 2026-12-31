@@ -139,18 +139,9 @@ class ClockServer(
     private val batteryFile = java.io.File(context.filesDir, "battery_events.json")
     private val thresholdFile = java.io.File(context.filesDir, "battery_threshold_events.json")
     private val switchStateFile = java.io.File(context.filesDir, "battery_switch_events.json")
-    private val batteryAutomationFile = java.io.File(context.filesDir, "battery_automation_config.json")
     @Volatile private var lastBatterySampleBucketMs = 0L
     @Volatile private var lastAutomationActionAtMs = 0L
     @Volatile private var lastAutomationAction = ""
-
-    // Tasmota switch dead-man's-switch safety timer (seconds). Every OFF heartbeat
-    // sets RuleTimer1 to this value; the switch reverts to ON if no heartbeat
-    // arrives within this window (see Rule1 configured on the Tasmota device).
-    private val safetyTimerSec = 900
-
-    private val automationLogger = AutomationLogger()
-    @Volatile private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
     private val serverStartMs = System.currentTimeMillis()
     private val activityEvents = java.util.concurrent.CopyOnWriteArrayList<ActivityEvent>()
@@ -208,17 +199,10 @@ class ClockServer(
         loadBatteryHistory()
         loadThresholdHistory()
         loadSwitchStateHistory()
-        loadBatteryAutomationConfig()
         activityEvents.add(ActivityEvent(serverStartMs, true, ActivityType.APP))
         activityEvents.add(ActivityEvent(serverStartMs, true, ActivityType.SCREEN))
         sampleSelfBattery(serverStartMs)
-        automationLogger.log("server_start", JSONObject()
-            .put("serverStartMs", serverStartMs)
-            .put("serverId", serverId)
-            .put("pid", android.os.Process.myPid())
-            .put("androidRelease", android.os.Build.VERSION.RELEASE)
-            .put("apiLevel", android.os.Build.VERSION.SDK_INT))
-        startNetworkMonitor()
+        recordThresholdSnapshot(getBatterySettingsFromState(), serverStartMs)
         heartbeat.scheduleAtFixedRate({
             val bytes = ": ping\n\n".toByteArray()
             for (c in sseClients.toList()) {
@@ -234,9 +218,6 @@ class ClockServer(
                 evaluateBatteryAutomation()
             } catch (e: Exception) {
                 Log.w(TAG, "Battery automation loop failed", e)
-                automationLogger.log("error", JSONObject()
-                    .put("source", "automation_loop")
-                    .put("err", e.message ?: e.javaClass.simpleName))
             }
         }, 5, 60, TimeUnit.SECONDS)
     }
@@ -539,12 +520,9 @@ class ClockServer(
                 uri == "/api/battery-switch/state" && session.method == Method.GET -> handleBatterySwitchState(session)
                 uri == "/api/battery-switch/on" && session.method == Method.POST -> handleBatterySwitchAction(session, "Power On", "ON")
                 uri == "/api/battery-switch/off" && session.method == Method.POST -> handleBatterySwitchAction(session, "Power Off", "OFF")
-                uri == "/api/battery-automation/config" && session.method == Method.GET -> handleBatteryAutomationConfigGet()
                 uri == "/api/battery-automation/config" && session.method == Method.POST -> handleBatteryAutomationConfig(session)
                 uri == "/api/battery-automation/debug" && session.method == Method.GET -> handleBatteryAutomationDebug()
                 uri == "/api/battery/sample" && session.method == Method.POST -> handleBatterySampleNow()
-                uri == "/api/automation-log" && session.method == Method.GET -> handleAutomationLog(session)
-                uri == "/api/automation-log/clear" && session.method == Method.POST -> handleAutomationLogClear(session)
                 uri == "/api/events" && session.method == Method.GET -> handleSse()
                 uri == "/api/url" && session.method == Method.GET -> handleGetUrl()
                 rootAssets.containsKey(uri) -> {
@@ -728,11 +706,9 @@ class ClockServer(
             lastNtpSyncTime = 0L
             lastP2pSyncTime = 0L
         }
-        // Note: screenClock_state used to trigger recordThresholdSnapshot here,
-        // but that produced spurious threshold-line oscillations in the battery
-        // chart (fallback settings landed in the history when state raced).
-        // Threshold snapshots are now recorded ONLY from handleBatteryAutomationConfig
-        // and loadBatteryAutomationConfig — the authoritative sources.
+        if (key == "screenClock_state") {
+            recordThresholdSnapshot(getBatterySettingsFromState(), System.currentTimeMillis())
+        }
 
         if (!perDeviceKeys.contains(key)) {
             broadcast(key, sanitizedValue)
@@ -766,27 +742,6 @@ class ClockServer(
         }
     }
 
-    private fun handleBatteryAutomationConfigGet(): Response {
-        // Returns the authoritative on-device automation config so remote
-        // browsers can seed their form from the server instead of blindly
-        // POSTing their own (empty) localStorage back and overwriting it.
-        val settings = getBatterySettingsFromState()
-        val hasPersisted = hasPersistedBatterySettingsInState()
-        val out = JSONObject().apply {
-            put("ok", true)
-            put("hasPersistedConfig", hasPersisted)
-            put("settings", JSONObject().apply {
-                put("enabled", settings.enabled)
-                put("switchIp", settings.switchIp)
-                put("thresholdOnPct", settings.thresholdOnPct)
-                put("thresholdOffPct", settings.thresholdOffPct)
-            })
-        }
-        return newFixedLengthResponse(Response.Status.OK, "application/json", out.toString()).apply {
-            addHeader("Cache-Control", "no-store")
-        }
-    }
-
     private fun handleBatteryAutomationConfig(session: IHTTPSession): Response {
         return try {
             val files = HashMap<String, String>()
@@ -803,13 +758,7 @@ class ClockServer(
             }.toString()
 
             state["screenClock_batteryAutomation"] = payload
-            saveBatteryAutomationConfig(payload)
             recordThresholdSnapshot(settings, System.currentTimeMillis())
-            automationLogger.log("config_received", JSONObject()
-                .put("enabled", settings.enabled)
-                .put("switchIp", settings.switchIp)
-                .put("thOn", settings.thresholdOnPct)
-                .put("thOff", settings.thresholdOffPct))
             onStateChangedListener?.invoke("screenClock_batteryAutomation", payload)
 
             val out = JSONObject().apply {
@@ -887,10 +836,9 @@ class ClockServer(
         try {
             if (!thresholdFile.exists()) return
             val arr = JSONArray(thresholdFile.readText())
-            val raw = mutableListOf<ThresholdPoint>()
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
-                raw.add(
+                thresholdHistory.add(
                     ThresholdPoint(
                         obj.getLong("ts"),
                         obj.getInt("thresholdOnPct"),
@@ -898,54 +846,10 @@ class ClockServer(
                     )
                 )
             }
-            val compacted = compactThresholdHistory(raw)
-            thresholdHistory.clear()
-            thresholdHistory.addAll(compacted)
-            if (compacted.size != raw.size) {
-                saveThresholdHistory()
-                Log.i(TAG, "Compacted threshold history from ${raw.size} to ${compacted.size} points")
-            }
             trimThresholdHistory()
         } catch (e: Exception) {
             Log.w(TAG, "Could not load threshold history", e)
         }
-    }
-
-    /**
-     * Compact threshold history:
-     * 1. Sort by timestamp.
-     * 2. Drop the hard-coded fallback pair (40, 85) whenever the preceding point
-     *    already matches the current persisted settings — those are the historical
-     *    spurious recordings from before A.6.
-     * 3. Collapse consecutive duplicates.
-     * Idempotent and one-way (only removes; never adds).
-     */
-    private fun compactThresholdHistory(points: List<ThresholdPoint>): List<ThresholdPoint> {
-        val sorted = points.sortedBy { it.timestampMs }
-        if (sorted.isEmpty()) return sorted
-        val current = try {
-            val raw = state["screenClock_batteryAutomation"]
-            if (!raw.isNullOrBlank()) parseBatterySettingsObject(JSONObject(raw)) else null
-        } catch (_: Exception) { null }
-        val out = mutableListOf<ThresholdPoint>()
-        for (p in sorted) {
-            val last = out.lastOrNull()
-            // Drop spurious fallback (40, 85) when neighbours are the real current values.
-            val isFallback = p.thresholdOnPct == 40 && p.thresholdOffPct == 85
-            val currentDiffers = current != null
-                && (current.thresholdOnPct != 40 || current.thresholdOffPct != 85)
-            if (isFallback && currentDiffers && last != null
-                && last.thresholdOnPct == current!!.thresholdOnPct
-                && last.thresholdOffPct == current.thresholdOffPct) {
-                continue
-            }
-            // Collapse consecutive duplicates.
-            if (last != null && last.thresholdOnPct == p.thresholdOnPct && last.thresholdOffPct == p.thresholdOffPct) {
-                continue
-            }
-            out.add(p)
-        }
-        return out
     }
 
     private fun loadSwitchStateHistory() {
@@ -1010,11 +914,6 @@ class ClockServer(
         val sampleTs = if (forcePoint) nowMs else bucket
         batteryHistory.add(BatteryPoint(sampleTs, clampPct(level, 0)))
         saveBatteryHistory()
-        automationLogger.log("sample_battery", JSONObject()
-            .put("batteryPct", level)
-            .put("milliWatts", batteryMilliWattsProvider())
-            .put("bucketTs", sampleTs)
-            .put("forced", forcePoint))
     }
 
     private fun handleBatterySampleNow(): Response {
@@ -1036,33 +935,7 @@ class ClockServer(
     }
 
     private fun recordThresholdSnapshot(settings: BatterySettings, nowMs: Long = System.currentTimeMillis()) {
-        // A.6: only accept snapshots when the settings we are about to record
-        // exactly match the currently-persisted in-memory payload. This eliminates
-        // fallback (40, 85) and race-window values from ever entering the
-        // history, which caused the horizontal threshold lines in the battery
-        // chart to oscillate.
-        if (!hasPersistedBatterySettingsInState()) {
-            automationLogger.log("threshold_snapshot_rejected", JSONObject()
-                .put("reason", "no_persisted_settings")
-                .put("thOn", settings.thresholdOnPct)
-                .put("thOff", settings.thresholdOffPct))
-            return
-        }
-        val explicit = state["screenClock_batteryAutomation"]
-        val persisted = try {
-            if (!explicit.isNullOrBlank()) parseBatterySettingsObject(JSONObject(explicit)) else null
-        } catch (_: Exception) { null }
-        if (persisted == null
-            || persisted.thresholdOnPct != settings.thresholdOnPct
-            || persisted.thresholdOffPct != settings.thresholdOffPct) {
-            automationLogger.log("threshold_snapshot_rejected", JSONObject()
-                .put("reason", "mismatch_state")
-                .put("thOn", settings.thresholdOnPct)
-                .put("thOff", settings.thresholdOffPct)
-                .put("persistedOn", persisted?.thresholdOnPct ?: JSONObject.NULL)
-                .put("persistedOff", persisted?.thresholdOffPct ?: JSONObject.NULL))
-            return
-        }
+        if (!hasPersistedBatterySettingsInState()) return
         val next = ThresholdPoint(nowMs, settings.thresholdOnPct, settings.thresholdOffPct)
         val prev = thresholdHistory.lastOrNull()
         if (prev != null && prev.thresholdOnPct == next.thresholdOnPct && prev.thresholdOffPct == next.thresholdOffPct) {
@@ -1070,256 +943,6 @@ class ClockServer(
         }
         thresholdHistory.add(next)
         saveThresholdHistory()
-        automationLogger.log("threshold_snapshot_recorded", JSONObject()
-            .put("thOn", settings.thresholdOnPct)
-            .put("thOff", settings.thresholdOffPct))
-    }
-
-    // ---- Battery-automation config persistence (A.1) ----
-
-    private fun loadBatteryAutomationConfig() {
-        try {
-            if (!batteryAutomationFile.exists()) {
-                automationLogger.log("config_loaded_from_disk", JSONObject()
-                    .put("existed", false)
-                    .put("parsedOk", false))
-                return
-            }
-            val raw = batteryAutomationFile.readText(Charsets.UTF_8)
-            val obj = JSONObject(raw)
-            val settings = parseBatterySettingsObject(obj)
-            // Re-serialise via parseBatterySettingsObject-normalised payload so
-            // state and disk stay identical after any legacy schema drift.
-            val normalised = JSONObject().apply {
-                put("enabled", settings.enabled)
-                put("switchIp", settings.switchIp)
-                put("thresholdOnPct", settings.thresholdOnPct)
-                put("thresholdOffPct", settings.thresholdOffPct)
-            }.toString()
-            state["screenClock_batteryAutomation"] = normalised
-            automationLogger.log("config_loaded_from_disk", JSONObject()
-                .put("existed", true)
-                .put("parsedOk", true)
-                .put("enabled", settings.enabled)
-                .put("switchIp", settings.switchIp)
-                .put("thOn", settings.thresholdOnPct)
-                .put("thOff", settings.thresholdOffPct))
-            // One deliberate snapshot at boot so the chart has an anchor point.
-            recordThresholdSnapshot(settings)
-        } catch (e: Exception) {
-            automationLogger.log("config_loaded_from_disk", JSONObject()
-                .put("existed", true)
-                .put("parsedOk", false)
-                .put("err", e.message ?: e.javaClass.simpleName))
-            Log.w(TAG, "Could not load battery automation config from disk", e)
-        }
-    }
-
-    private fun saveBatteryAutomationConfig(payload: String) {
-        try {
-            val parent = batteryAutomationFile.parentFile
-            val tmp = java.io.File(parent, "${batteryAutomationFile.name}.tmp")
-            tmp.writeText(payload, Charsets.UTF_8)
-            if (batteryAutomationFile.exists()) batteryAutomationFile.delete()
-            if (!tmp.renameTo(batteryAutomationFile)) {
-                // Fallback if renameTo fails across FS quirks.
-                batteryAutomationFile.writeText(payload, Charsets.UTF_8)
-                try { tmp.delete() } catch (_: Exception) {}
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not save battery automation config", e)
-            automationLogger.log("error", JSONObject()
-                .put("source", "save_config")
-                .put("err", e.message ?: e.javaClass.simpleName))
-        }
-    }
-
-    // ---- Network + power-save diagnostics (A.5) ----
-
-    private fun startNetworkMonitor() {
-        try {
-            val cm = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
-                as? android.net.ConnectivityManager ?: return
-            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: android.net.Network) {
-                    automationLogger.log("network_available", currentNetworkFields())
-                }
-                override fun onLost(network: android.net.Network) {
-                    automationLogger.log("network_lost", currentNetworkFields())
-                }
-                override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
-                    automationLogger.log("network_capabilities_changed", currentNetworkFields())
-                }
-            }
-            cm.registerDefaultNetworkCallback(cb)
-            networkCallback = cb
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not register default network callback", e)
-        }
-    }
-
-    private fun currentNetworkFields(): JSONObject {
-        val info = defaultNetworkInfo()
-        return JSONObject().apply {
-            put("transport", info.first ?: JSONObject.NULL)
-            put("validated", info.second)
-            put("rssiDbm", info.third ?: JSONObject.NULL)
-            put("powerSaveMode", isInPowerSaveMode())
-        }
-    }
-
-    /** Returns (transport, validated, rssiDbm-or-null-when-not-wifi). */
-    private fun defaultNetworkInfo(): Triple<String?, Boolean, Int?> {
-        return try {
-            val cm = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
-                as? android.net.ConnectivityManager ?: return Triple(null, false, null)
-            val network = cm.activeNetwork ?: return Triple(null, false, null)
-            val caps = cm.getNetworkCapabilities(network) ?: return Triple(null, false, null)
-            val transport = when {
-                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
-                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
-                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
-                else -> "OTHER"
-            }
-            val validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            val rssi = if (transport == "WIFI") {
-                val wm = context.getSystemService(android.content.Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-                @Suppress("DEPRECATION") val r = wm?.connectionInfo?.rssi
-                if (r != null && r != -127) r else null
-            } else null
-            Triple(transport, validated, rssi)
-        } catch (_: Exception) { Triple(null, false, null) }
-    }
-
-    private fun isInPowerSaveMode(): Boolean {
-        return try {
-            val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
-            pm?.isPowerSaveMode == true
-        } catch (_: Exception) { false }
-    }
-
-    /** Base fields shared by every automation-loop log entry. */
-    private fun automationBaseFields(settings: BatterySettings, battery: Int, targetState: String?): JSONObject {
-        val net = defaultNetworkInfo()
-        return JSONObject().apply {
-            put("batteryPct", battery)
-            put("settingsEnabled", settings.enabled)
-            put("switchIp", settings.switchIp)
-            put("thOn", settings.thresholdOnPct)
-            put("thOff", settings.thresholdOffPct)
-            put("targetState", targetState ?: JSONObject.NULL)
-            put("lastAction", if (lastAutomationAction.isBlank()) JSONObject.NULL else lastAutomationAction)
-            put("wifiLockHeld", wifiLockHeldProvider())
-            put("powerSaveMode", isInPowerSaveMode())
-            put("defaultNetwork", net.first ?: JSONObject.NULL)
-            put("networkValidated", net.second)
-            put("rssiDbm", net.third ?: JSONObject.NULL)
-        }
-    }
-
-    // ---- Automation log HTTP endpoints (A.4) ----
-
-    private fun handleAutomationLog(session: IHTTPSession): Response {
-        val tailParam = session.parms["tail"]?.toIntOrNull()
-        val sinceParam = session.parms["since"]?.toLongOrNull()
-        var body = automationLogger.readAll()
-        if (sinceParam != null) {
-            body = body.lineSequence()
-                .filter { line ->
-                    if (line.isBlank()) return@filter false
-                    try { JSONObject(line).optLong("ts", 0L) >= sinceParam } catch (_: Exception) { false }
-                }
-                .joinToString(separator = "\n", postfix = if (body.endsWith("\n")) "\n" else "")
-        }
-        if (tailParam != null && tailParam > 0) {
-            val lines = body.trimEnd('\n').split('\n').filter { it.isNotEmpty() }
-            body = if (lines.size <= tailParam) {
-                if (lines.isEmpty()) "" else lines.joinToString("\n") + "\n"
-            } else {
-                lines.takeLast(tailParam).joinToString("\n") + "\n"
-            }
-        }
-        return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", body).apply {
-            addHeader("Cache-Control", "no-store")
-        }
-    }
-
-    private fun handleAutomationLogClear(session: IHTTPSession): Response {
-        val confirm = session.parms["confirm"]
-        if (confirm != "1") {
-            val out = JSONObject().put("ok", false).put("error", "confirm=1 required")
-            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json", out.toString())
-        }
-        automationLogger.clear()
-        return newFixedLengthResponse(Response.Status.OK, "application/json", "{\"ok\":true}")
-    }
-
-    /**
-     * Persistent JSON-lines log for battery automation diagnostics.
-     * Size-based rotation to keep ~500 KB total on disk. All writes go through
-     * a dedicated single-threaded executor so the network / heartbeat threads
-     * never block on I/O.
-     */
-    private inner class AutomationLogger {
-        private val logFile = java.io.File(context.filesDir, "automation.log")
-        private val rotatedFile = java.io.File(context.filesDir, "automation.log.1")
-        private val executor = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "wv-clock-automation-logger").apply { isDaemon = true }
-        }
-        private val maxBytes = 256L * 1024
-        private val isoFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US)
-            .also { it.timeZone = java.util.TimeZone.getTimeZone("UTC") }
-
-        fun log(event: String, extras: JSONObject = JSONObject()) {
-            val ts = System.currentTimeMillis()
-            executor.execute {
-                try {
-                    val record = JSONObject().apply {
-                        put("ts", ts)
-                        put("isoTs", synchronized(isoFmt) { isoFmt.format(java.util.Date(ts)) })
-                        put("event", event)
-                        val keys = extras.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            put(k, extras.opt(k))
-                        }
-                    }
-                    rotateIfNeeded()
-                    java.io.FileOutputStream(logFile, true).use { fos ->
-                        fos.write((record.toString() + "\n").toByteArray(Charsets.UTF_8))
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "AutomationLogger write failed", e)
-                }
-            }
-        }
-
-        private fun rotateIfNeeded() {
-            try {
-                if (logFile.exists() && logFile.length() >= maxBytes) {
-                    if (rotatedFile.exists()) rotatedFile.delete()
-                    logFile.renameTo(rotatedFile)
-                }
-            } catch (_: Exception) { }
-        }
-
-        fun readAll(): String {
-            val sb = StringBuilder()
-            try {
-                if (rotatedFile.exists()) sb.append(rotatedFile.readText(Charsets.UTF_8))
-                if (logFile.exists()) sb.append(logFile.readText(Charsets.UTF_8))
-            } catch (e: Exception) {
-                Log.w(TAG, "AutomationLogger read failed", e)
-            }
-            return sb.toString()
-        }
-
-        fun clear() {
-            try {
-                if (logFile.exists()) logFile.delete()
-                if (rotatedFile.exists()) rotatedFile.delete()
-            } catch (_: Exception) { }
-        }
     }
 
     private fun normalizeSwitchHost(input: String): String {
@@ -1378,100 +1001,41 @@ class ClockServer(
 
     private fun evaluateBatteryAutomation() {
         val settings = getBatterySettingsFromState()
+        recordThresholdSnapshot(settings, System.currentTimeMillis())
+        if (!settings.enabled || settings.switchIp.isBlank()) return
         val battery = batteryLevelProvider()
-
-        if (!settings.enabled) {
-            automationLogger.log("automation_skip", automationBaseFields(settings, battery, null).put("reason", "disabled"))
-            return
-        }
-        if (settings.switchIp.isBlank()) {
-            automationLogger.log("automation_skip", automationBaseFields(settings, battery, null).put("reason", "no_switch_ip"))
-            return
-        }
-        if (battery < 0) {
-            automationLogger.log("automation_skip", automationBaseFields(settings, battery, null).put("reason", "battery_unavailable"))
-            return
-        }
-
-        // Target state uses hysteresis: above thOff → OFF, below thOn → ON.
-        // Inside the band the target sticks to whatever we last commanded so
-        // that we keep sending OFF heartbeats during the whole descent.
-        val targetState = when {
+        if (battery < 0) return
+        val desiredAction = when {
             battery >= settings.thresholdOffPct -> "off"
             battery <= settings.thresholdOnPct -> "on"
-            else -> if (lastAutomationAction == "off") "off" else "on"
+            else -> ""
+        }
+        if (desiredAction.isBlank()) return
+
+        val desiredPower = if (desiredAction == "on") "ON" else "OFF"
+        var currentPower: String? = null
+        try {
+            val currentRaw = tasmotaCommand(settings.switchIp, "Power")
+            currentPower = normalizedPower(currentRaw)
+            if (currentPower != null) recordSwitchState(currentPower)
+            if (currentPower == desiredPower) return
+        } catch (_: Exception) {
+            // Non-fatal: continue to command path below.
         }
 
-        automationLogger.log("automation_tick", automationBaseFields(settings, battery, targetState))
-
-        if (targetState == "off") {
-            // Heartbeat: always send Backlog Power1 0; RuleTimer1 <safety>
-            // — this resets the switch-side dead-man's-switch timer every tick.
-            // We deliberately do not short-circuit when the switch is already OFF;
-            // the heartbeat is the whole point.
-            val command = "Backlog Power1 0; RuleTimer1 $safetyTimerSec"
-            val startMs = System.currentTimeMillis()
-            try {
-                val raw = tasmotaCommand(settings.switchIp, command)
-                val elapsed = System.currentTimeMillis() - startMs
-                recordSwitchState("OFF")
-                lastAutomationAction = "off"
-                lastAutomationActionAtMs = System.currentTimeMillis()
-                automationLogger.log("switch_command_sent", automationBaseFields(settings, battery, targetState)
-                    .put("commandSent", command)
-                    .put("commandOk", true)
-                    .put("elapsedMs", elapsed)
-                    .put("raw", raw.toString().take(200)))
-            } catch (e: Exception) {
-                automationLogger.log("switch_command_sent", automationBaseFields(settings, battery, targetState)
-                    .put("commandSent", command)
-                    .put("commandOk", false)
-                    .put("elapsedMs", System.currentTimeMillis() - startMs)
-                    .put("err", e.message ?: e.javaClass.simpleName))
-                Log.w(TAG, "Battery automation OFF heartbeat failed", e)
-            }
-        } else {
-            // ON is a one-shot: query first, only send if the switch isn't already ON.
-            var currentPower: String? = null
-            val queryStart = System.currentTimeMillis()
-            try {
-                val currentRaw = tasmotaCommand(settings.switchIp, "Power")
-                currentPower = normalizedPower(currentRaw)
-                if (currentPower != null) recordSwitchState(currentPower)
-                automationLogger.log("switch_query", automationBaseFields(settings, battery, targetState)
-                    .put("querySucceeded", true)
-                    .put("queriedPower", currentPower ?: JSONObject.NULL)
-                    .put("elapsedMs", System.currentTimeMillis() - queryStart))
-            } catch (e: Exception) {
-                automationLogger.log("switch_query", automationBaseFields(settings, battery, targetState)
-                    .put("querySucceeded", false)
-                    .put("elapsedMs", System.currentTimeMillis() - queryStart)
-                    .put("err", e.message ?: e.javaClass.simpleName))
-            }
-            if (currentPower == "ON") {
-                lastAutomationAction = "on"
-                return
-            }
-            val cmdStart = System.currentTimeMillis()
-            try {
-                val raw = tasmotaCommand(settings.switchIp, "Power On")
-                val power = normalizedPower(raw) ?: "ON"
-                recordSwitchState(power)
-                lastAutomationAction = "on"
-                lastAutomationActionAtMs = System.currentTimeMillis()
-                automationLogger.log("switch_command_sent", automationBaseFields(settings, battery, targetState)
-                    .put("commandSent", "Power On")
-                    .put("commandOk", true)
-                    .put("elapsedMs", System.currentTimeMillis() - cmdStart)
-                    .put("raw", raw.toString().take(200)))
-            } catch (e: Exception) {
-                automationLogger.log("switch_command_sent", automationBaseFields(settings, battery, targetState)
-                    .put("commandSent", "Power On")
-                    .put("commandOk", false)
-                    .put("elapsedMs", System.currentTimeMillis() - cmdStart)
-                    .put("err", e.message ?: e.javaClass.simpleName))
-                Log.w(TAG, "Battery automation ON command failed", e)
-            }
+        val now = System.currentTimeMillis()
+        val sameActionCooldown = desiredAction == lastAutomationAction && now - lastAutomationActionAtMs < minAutomationActionIntervalMs
+        if (sameActionCooldown && (currentPower == null || currentPower == desiredPower)) {
+            return
+        }
+        try {
+            val raw = tasmotaCommand(settings.switchIp, if (desiredAction == "on") "Power On" else "Power Off")
+            val power = normalizedPower(raw) ?: desiredPower
+            recordSwitchState(power)
+            lastAutomationAction = desiredAction
+            lastAutomationActionAtMs = now
+        } catch (e: Exception) {
+            Log.w(TAG, "Battery automation command failed", e)
         }
     }
 
@@ -1582,19 +1146,9 @@ class ClockServer(
             recordSwitchState(power)
             // Allow next automation cycle to re-evaluate immediately after a manual action.
             lastAutomationActionAtMs = 0L
-            automationLogger.log("manual_switch", JSONObject()
-                .put("host", host)
-                .put("command", command)
-                .put("power", power)
-                .put("ok", true))
             val out = JSONObject().put("ok", true).put("power", power).put("raw", raw)
             newFixedLengthResponse(Response.Status.OK, "application/json", out.toString())
         } catch (e: Exception) {
-            automationLogger.log("manual_switch", JSONObject()
-                .put("host", host)
-                .put("command", command)
-                .put("ok", false)
-                .put("err", e.message ?: e.javaClass.simpleName))
             val out = JSONObject().put("ok", false).put("error", e.message ?: "Switch command failed")
             newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json", out.toString())
         }
@@ -2031,6 +1585,7 @@ class ClockServer(
         }
         val settings = getBatterySettingsFromState()
         sampleSelfBattery(now)
+        recordThresholdSnapshot(settings, now)
         val batterySamplesInWindow = batteryHistory
             .filter { it.timestampMs >= bucketZero && it.timestampMs <= now }
             .sortedBy { it.timestampMs }
