@@ -2111,6 +2111,10 @@ class ClockServer(
             val usedMb = (mi.totalMem - mi.availMem) / 1_048_576L
             val totalMb = mi.totalMem / 1_048_576L
             row("RAM used / total", "$usedMb / $totalMb MB")
+            val appPssKb = try {
+                am.getProcessMemoryInfo(intArrayOf(android.os.Process.myPid())).firstOrNull()?.totalPss ?: 0
+            } catch (e: Exception) { 0 }
+            row("App memory", if (appPssKb > 0) "${appPssKb / 1024} MB" else "-")
             // Wi-Fi RSSI
             val wm = context.applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
             @Suppress("DEPRECATION") val rssi = wm?.connectionInfo?.rssi

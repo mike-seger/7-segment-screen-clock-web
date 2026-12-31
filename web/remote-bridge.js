@@ -1303,7 +1303,7 @@
     var preferred = [
       "Brand / Model", "IP Address", "OS", resolutionLabel, "Density (DPI)",
       "Android ID", "Build", "Git commit", "Uptime", "App uptime",
-      "Battery temp", "RAM used / total", "Wi-Fi signal"
+      "Battery temp", "RAM used / total", "App memory", "Wi-Fi signal"
     ];
     var seen = {};
     var labels = [];
@@ -1486,8 +1486,8 @@
     ctx.textAlign = "left";
   }
 
-  function exportConsolidatedInfoTsv(deviceInfos, labels, overlayState) {
-    if (!Array.isArray(deviceInfos) || !deviceInfos.length) return;
+  function buildConsolidatedInfoTsv(deviceInfos, labels, overlayState) {
+    if (!Array.isArray(deviceInfos) || !deviceInfos.length) return "";
     var header = ["Field"].concat(deviceInfos.map(function(d) {
       return (d.ipDisplay || "-") + " | " + (d.brandModel || "device");
     }));
@@ -1495,13 +1495,79 @@
     labels.forEach(function(label) {
       var cols = [label];
       deviceInfos.forEach(function(d) {
-        var val = "-";
-          val = getConsolidatedValue(d, label, overlayState);
+        var val = getConsolidatedValue(d, label, overlayState);
         cols.push(String(val).replace(/[\t\n\r]+/g, " "));
       });
       rows.push(cols.join("\t"));
     });
-    var blob = new Blob([rows.join("\n")], { type: "text/tab-separated-values;charset=utf-8" });
+    return rows.join("\n");
+  }
+
+  function fallbackCopyText(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none;";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+    if (ta.parentNode) ta.parentNode.removeChild(ta);
+    return ok;
+  }
+
+  function setInfoIconButtonIcon(btn, iconName) {
+    var icon = btn ? btn.querySelector(".symbol") : null;
+    if (icon) icon.textContent = iconName;
+  }
+
+  function createInfoIconButton(iconName, label) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.style.cssText = "background:#17202a;border:1px solid #314055;color:#9fd8ff;border-radius:999px;padding:0;width:32px;height:32px;font:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;";
+    var icon = document.createElement("span");
+    icon.className = "symbol";
+    icon.setAttribute("aria-hidden", "true");
+    icon.style.fontSize = "18px";
+    icon.textContent = iconName;
+    btn.appendChild(icon);
+    return btn;
+  }
+
+  function copyConsolidatedInfoTsv(deviceInfos, labels, overlayState, btn) {
+    var text = buildConsolidatedInfoTsv(deviceInfos, labels, overlayState);
+    if (!text) return;
+    var icon = btn ? btn.querySelector(".symbol") : null;
+    var originalIcon = icon ? icon.textContent : "content_copy";
+    var copiedTimer = null;
+    var markCopied = function() {
+      if (!btn) return;
+      setInfoIconButtonIcon(btn, "check_circle");
+      btn.title = "Copied";
+      btn.setAttribute("aria-label", "Copied");
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(function() {
+        setInfoIconButtonIcon(btn, originalIcon);
+        btn.title = "Copy";
+        btn.setAttribute("aria-label", "Copy");
+      }, 1200);
+    };
+    var fallback = function() {
+      if (fallbackCopyText(text)) markCopied();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(markCopied).catch(fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function exportConsolidatedInfoTsv(deviceInfos, labels, overlayState) {
+    var text = buildConsolidatedInfoTsv(deviceInfos, labels, overlayState);
+    if (!text) return;
+    var blob = new Blob([text], { type: "text/tab-separated-values;charset=utf-8" });
     var a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "network-device-info-" + formatBuildLikeTimestamp(Date.now()).replace(/[ :]/g, "-") + ".tsv";
@@ -1515,7 +1581,8 @@
   }
 
   function renderConsolidatedInfoOverlay(deviceInfos, overlayState) {
-    removeInfoOverlay();
+    var existingOverlay = document.getElementById(INFO_OVERLAY_ID);
+    if (existingOverlay && existingOverlay.parentNode) existingOverlay.parentNode.removeChild(existingOverlay);
     ensureInfoOverlayScrollStyles();
 
     var overlay = document.createElement("div");
@@ -1527,9 +1594,7 @@
     var title = document.createElement("div");
     title.textContent = "Network Device Info | Information as of " + ((overlayState && overlayState.infoAsOf) || formatBuildLikeTimestamp(Date.now()));
     title.style.cssText = "font-size:13px;font-weight:bold;color:#9fd8ff;letter-spacing:0.04em;text-transform:uppercase;";
-    var closeBtn = document.createElement("button");
-    closeBtn.textContent = "\u00d7";
-    closeBtn.style.cssText = "background:transparent;border:none;color:#8ea5ba;font-size:22px;cursor:pointer;line-height:1;padding:0 4px;";
+    var closeBtn = createInfoIconButton("close", "Close");
     closeBtn.addEventListener("click", removeInfoOverlay);
     var titleWrap = document.createElement("div");
     titleWrap.appendChild(title);
@@ -1540,10 +1605,11 @@
 
     var localVisible = deviceInfos.some(function(d) { return d && d.isLocal; });
     if (localVisible) {
-      var localToggle = document.createElement("button");
-      localToggle.type = "button";
-      localToggle.textContent = overlayState && overlayState.localCollapsed ? "show local" : "hide local";
-      localToggle.style.cssText = "background:#17202a;border:1px solid #314055;color:#9fd8ff;border-radius:999px;padding:4px 10px;font:inherit;cursor:pointer;";
+      var localCollapsed = !!(overlayState && overlayState.localCollapsed);
+      var localToggle = createInfoIconButton(
+        localCollapsed ? "unfold_more" : "unfold_less",
+        localCollapsed ? "Show local" : "Hide local"
+      );
       localToggle.addEventListener("click", function() {
         consolidatedInfoState.localCollapsed = !consolidatedInfoState.localCollapsed;
         saveJsonCache(CONSOLIDATED_INFO_STATE_KEY, consolidatedInfoState);
@@ -1551,10 +1617,9 @@
       });
       actions.appendChild(localToggle);
     }
-    var exportBtn = document.createElement("button");
-    exportBtn.type = "button";
-    exportBtn.textContent = "export";
-    exportBtn.style.cssText = "background:#17202a;border:1px solid #314055;color:#9fd8ff;border-radius:999px;padding:4px 10px;font:inherit;cursor:pointer;";
+    var copyBtn = createInfoIconButton("content_copy", "Copy");
+    actions.appendChild(copyBtn);
+    var exportBtn = createInfoIconButton("download", "Export");
     actions.appendChild(exportBtn);
     actions.appendChild(closeBtn);
     header.appendChild(actions);
@@ -1586,6 +1651,9 @@
       });
     });
     body.appendChild(grid);
+    copyBtn.addEventListener("click", function() {
+      copyConsolidatedInfoTsv(visibleInfos, labels, overlayState, copyBtn);
+    });
     exportBtn.addEventListener("click", function() {
       exportConsolidatedInfoTsv(visibleInfos, labels, overlayState);
     });

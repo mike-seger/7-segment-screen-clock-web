@@ -15,6 +15,7 @@
 - Package mac app: `cd desktop && npm run package:mac`
 - Build and install mac app into `/Applications`: `cd desktop && npm run package:install`
 - Icon: `desktop/build/icon.icns` is generated from `web/icon.svg` on every package run (`desktop/scripts/generate-icon.sh`, requires `rsvg-convert` and macOS `iconutil`)
+- Build info: every package run regenerates `desktop/build-info.json` (`buildTime`, `gitCommit`) via `desktop/scripts/generate-build-info.js`; bundled into the app for `/api/info` Build / Git commit
 
 ## Notes
 - Build outputs are generated in [mobile/wv-clock/app/build/](../../mobile/wv-clock/app/build) and [desktop/dist/](../../desktop/dist) when packaging.

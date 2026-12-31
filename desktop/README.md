@@ -48,6 +48,11 @@ npm run package:install
 > `build/icon.icns` from [`../web/icon.svg`](../web/icon.svg) (green glyph on a
 > rounded black square) via [`scripts/generate-icon.sh`](scripts/generate-icon.sh).
 > This requires macOS `iconutil` and `rsvg-convert` (`brew install librsvg`).
+>
+> **Build info:** Every package run also regenerates `build-info.json`
+> (`buildTime` + `gitCommit`) via [`scripts/generate-build-info.js`](scripts/generate-build-info.js).
+> It is bundled into the app and reported as `Build` / `Git commit` in `/api/info`
+> (visible in the *Network Device Info* overlay).
 
 ### Advanced macOS Package Constraints
 If you want to package specifically for macOS architectures:

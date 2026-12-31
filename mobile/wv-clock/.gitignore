@@ -8,3 +8,6 @@ captures/
 .cxx/
 # Web assets are copied in by the syncWebAssets task
 app/src/main/assets/web/
+
+# Local device short names for deployment
+devices.txt

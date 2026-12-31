@@ -6,8 +6,9 @@
   "scripts": {
     "start": "electron .",
     "icon": "bash scripts/generate-icon.sh",
-    "package": "npm run icon && electron-builder",
-    "package:mac": "npm run icon && electron-builder --mac",
+    "build-info": "node scripts/generate-build-info.js",
+    "package": "npm run icon && npm run build-info && electron-builder",
+    "package:mac": "npm run icon && npm run build-info && electron-builder --mac",
     "package:install": "bash scripts/package-install.sh"
   },
   "build": {
@@ -21,7 +22,8 @@
     "files": [
       "main.js",
       "preload.js",
-      "package.json"
+      "package.json",
+      "build-info.json"
     ],
     "extraResources": [
       {

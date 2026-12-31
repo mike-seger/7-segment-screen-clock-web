@@ -68,6 +68,30 @@ sdk use java 17.0.19-librca
 
 Use `-Pdevice=<serial>` to target one device explicitly.
 
+## Deploy to all devices in a local list
+
+Local device short names live in `mobile/wv-clock/devices.txt` (git-ignored,
+one name per line, optional `:port`, default `5555`, `#` comments allowed):
+
+```
+lenovo-tab-m9-1
+samsung-t220
+lenovo-tab-one-1
+redmi-15c
+```
+
+Then connect and deploy to all of them in one step:
+
+```bash
+cd mobile/wv-clock
+./scripts/deploy-all.sh
+```
+
+The script runs `adb connect <name>:<port>` for each entry, waits for it to
+come online (`CONNECT_TIMEOUT_SEC`, default 15), then runs
+`./gradlew deployToDevice -Pdevice=- -PdeployFailOnAnyError=true`.
+Override the list path with `DEVICES_FILE=/path/to/devices.txt`.
+
 If you remove the app first with `adb uninstall com.github.mikeseger.wvclock`,
 `adb` may report `Unknown package` when the app is already gone. That is
 harmless and does not block the next deploy.

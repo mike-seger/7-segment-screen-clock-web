@@ -1,4 +1,4 @@
-const { app, BrowserWindow, powerMonitor, ipcMain } = require('electron');
+const { app, BrowserWindow, powerMonitor, ipcMain, screen } = require('electron');
 const path = require('path');
 const express = require('express');
 const cors = require('cors');
@@ -8,14 +8,23 @@ const fs = require('fs');
 const os = require('os');
 const { execSync } = require('child_process');
 
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
+
 const SERVER_START_MS = Date.now();
+const BUILD_INFO = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'build-info.json'), 'utf8')); }
+  catch (_) { return {}; }
+})();
 const GIT_COMMIT = (() => {
-  try { return execSync('git rev-parse --short HEAD', { cwd: path.join(__dirname, '..'), timeout: 2000 }).toString().trim(); }
-  catch (_) { return 'unknown'; }
+  try { return execSync('git rev-parse --short HEAD', { cwd: path.join(__dirname, '..'), timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
+  catch (_) { return BUILD_INFO.gitCommit || 'unknown'; }
 })();
 const BUILD_TIME = (() => {
-  try { return execSync('git log -1 --format=%cI HEAD', { cwd: path.join(__dirname, '..'), timeout: 2000 }).toString().trim(); }
-  catch (_) { return 'unknown'; }
+  try { return execSync('git log -1 --format=%cI HEAD', { cwd: path.join(__dirname, '..'), timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
+  catch (_) { return BUILD_INFO.buildTime || 'unknown'; }
 })();
 const activityLog = [{ timestampMs: SERVER_START_MS, isAwake: true }];
 
@@ -457,6 +466,40 @@ function fmtBuildTime(iso) {
   } catch (_) { return iso; }
 }
 
+function getRamUsageMb() {
+  const totalMb = Math.round(os.totalmem() / 1048576);
+  let availableBytes = os.freemem();
+  if (process.platform === 'darwin') {
+    try {
+      const vmStat = execSync('vm_stat', { timeout: 2000, env: { ...process.env, LC_ALL: 'C' } }).toString();
+      const pageSizeMatch = vmStat.match(/page size of (\d+) bytes/);
+      const pageSize = pageSizeMatch ? Number(pageSizeMatch[1]) : 16384;
+      const pageCount = (label) => {
+        const match = vmStat.match(new RegExp(`${label}:\\s+(\\d+)\\.`));
+        return match ? Number(match[1]) : 0;
+      };
+      const availablePages = pageCount('Pages free') + pageCount('Pages inactive')
+        + pageCount('Pages speculative') + pageCount('Pages purgeable');
+      if (availablePages > 0) availableBytes = availablePages * pageSize;
+    } catch (_) {}
+  }
+  const usedMb = Math.max(0, Math.round((os.totalmem() - availableBytes) / 1048576));
+  return { usedMb, totalMb };
+}
+
+function getAppMemoryMb() {
+  try {
+    const metrics = app.getAppMetrics();
+    const totalKb = metrics.reduce((sum, m) => {
+      const kb = m && m.memory && Number(m.memory.workingSetSize);
+      return sum + (Number.isFinite(kb) ? kb : 0);
+    }, 0);
+    return totalKb > 0 ? Math.round(totalKb / 1024) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function fmtUptime(ms) {
   const totalS = Math.floor(ms / 1000), m = Math.floor(totalS / 60) % 60, h = Math.floor(totalS / 3600) % 24, d = Math.floor(totalS / 86400);
   if (d > 0) return `${d}d ${h}h ${m}m`;
@@ -863,15 +906,30 @@ expressApp.get('/api/info', (req, res) => {
   const thresholdOn = buildThresholdSeries(bucketZero, bucketCount, bucketMs, 'thresholdOnPct', batterySettings.thresholdOnPct);
   const thresholdOff = buildThresholdSeries(bucketZero, bucketCount, bucketMs, 'thresholdOffPct', batterySettings.thresholdOffPct);
   const switchOn = buildSwitchSeries(bucketZero, bucketCount, bucketMs);
+  let resolution = '-';
+  let densityDpi = '-';
+  try {
+    const display = screen.getPrimaryDisplay();
+    const scaleFactor = display.scaleFactor || 1;
+    resolution = `${Math.round(display.size.width * scaleFactor)} \u00d7 ${Math.round(display.size.height * scaleFactor)}`;
+    densityDpi = String(Math.round(96 * scaleFactor));
+  } catch (_) {}
+  const ram = getRamUsageMb();
+  const appMemoryMb = getAppMemoryMb();
   res.json({
     attrs: [
       { label: 'Brand / Model', value: `${os.type()}  /  ${os.hostname()}` },
       { label: 'OS', value: `${process.platform} ${os.release()}` },
       { label: 'IP Address', value: HOST_IP || '-' },
       { label: 'MAC Address', value: HOST_MAC || '-' },
+      { label: 'Resolution (w \u00d7 h)', value: resolution },
+      { label: 'Density (DPI)', value: densityDpi },
       { label: 'Build', value: fmtBuildTime(BUILD_TIME) },
       { label: 'Git commit', value: GIT_COMMIT },
-      { label: 'Uptime', value: fmtUptime(Math.round(process.uptime() * 1000)) }
+      { label: 'Uptime', value: fmtUptime(Math.round(os.uptime() * 1000)) },
+      { label: 'App uptime', value: fmtUptime(now - SERVER_START_MS) },
+      { label: 'RAM used / total', value: `${ram.usedMb} / ${ram.totalMb} MB` },
+      { label: 'App memory', value: appMemoryMb != null ? `${appMemoryMb} MB` : '-' }
     ],
     serverStartMs: SERVER_START_MS,
     nowMs: now,
@@ -1312,12 +1370,25 @@ function createWindow() {
 
 app.on('ready', createWindow);
 
-app.on('window-all-closed', function () {
+app.on('second-instance', function () {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  } else if (app.isReady()) {
+    createWindow();
+  }
+});
+
+app.on('before-quit', function () {
   try {
     safeCloseDgramSocket(udpSocket);
     safeCloseDgramSocket(syncSocket);
     server.close();
   } catch (e) {}
+});
+
+app.on('window-all-closed', function () {
   if (process.platform !== 'darwin') {
     app.quit();
   }
