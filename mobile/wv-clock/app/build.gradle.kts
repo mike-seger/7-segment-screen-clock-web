@@ -162,13 +162,48 @@ tasks.register<Exec>("deployToDevice") {
                 return@forEach
             }
 
-            // Grant SYSTEM_ALERT_WINDOW (overlay permission) so the PowerVR watchdog
-            // can add its invisible 1x1 BAL-exemption window.  This permission is
-            // normally granted once by the user via Settings; pre-grant it here so
-            // dev installs never redirect to the Settings screen on launch.
+            // Grant SYSTEM_ALERT_WINDOW (overlay permission) so the watchdog can
+            // add its invisible 1x1 BAL-exemption window when relaunching the clock.
+            // Query first: on MIUI/HyperOS, re-setting an already-allowed
+            // SYSTEM_ALERT_WINDOW op has been observed to revoke it.
+            // Also whitelist the app from battery optimization so OEM cleaners do
+            // not kill the liveness watchdog.
+            val overlayOpOutput = ByteArrayOutputStream()
             project.exec {
-                commandLine(adb + listOf("shell", "appops", "set", debugApplicationId, "SYSTEM_ALERT_WINDOW", "allow"))
+                commandLine(adb + listOf("shell", "cmd", "appops", "get", debugApplicationId, "SYSTEM_ALERT_WINDOW"))
                 isIgnoreExitValue = true
+                standardOutput = overlayOpOutput
+                errorOutput = overlayOpOutput
+            }
+            if (!overlayOpOutput.toString().contains(": allow")) {
+                project.exec {
+                    commandLine(adb + listOf("shell", "cmd", "appops", "set", debugApplicationId, "SYSTEM_ALERT_WINDOW", "allow"))
+                    isIgnoreExitValue = true
+                }
+            }
+            project.exec {
+                commandLine(adb + listOf("shell", "cmd", "deviceidle", "whitelist", "+$debugApplicationId"))
+                isIgnoreExitValue = true
+            }
+
+            // MIUI/HyperOS (Redmi) gates background activity starts behind its own
+            // custom appops. Grant them so the liveness watchdog can relaunch
+            // MainActivity; this block is skipped on non-MIUI devices.
+            val miuiProp = ByteArrayOutputStream()
+            val miuiResult = project.exec {
+                commandLine(adb + listOf("shell", "getprop", "ro.miui.ui.version.code"))
+                isIgnoreExitValue = true
+                standardOutput = miuiProp
+                errorOutput = miuiProp
+            }
+            val isMiuiDevice = miuiResult.exitValue == 0 && miuiProp.toString().trim().isNotEmpty()
+            if (isMiuiDevice) {
+                for (op in listOf("10008", "10017", "10020", "10021")) {
+                    project.exec {
+                        commandLine(adb + listOf("shell", "cmd", "appops", "set", debugApplicationId, op, "allow"))
+                        isIgnoreExitValue = true
+                    }
+                }
             }
 
             val startOutput = ByteArrayOutputStream()
@@ -190,6 +225,44 @@ tasks.register<Exec>("deployToDevice") {
                 logger.warn("Launch failed on $serial: $reason")
                 failed += serial to reason
                 return@forEach
+            }
+
+            if (isMiuiDevice) {
+                // MIUI resets SYSTEM_ALERT_WINDOW to ignore when the freshly
+                // installed app is first launched. Re-grant after that first
+                // launch, then restart once so MainActivity.onResume() can start
+                // WatchdogService with the permission in place.
+                val overlayAfterStart = ByteArrayOutputStream()
+                project.exec {
+                    commandLine(adb + listOf("shell", "cmd", "appops", "get", debugApplicationId, "SYSTEM_ALERT_WINDOW"))
+                    isIgnoreExitValue = true
+                    standardOutput = overlayAfterStart
+                    errorOutput = overlayAfterStart
+                }
+                if (!overlayAfterStart.toString().contains(": allow")) {
+                    project.exec {
+                        commandLine(adb + listOf("shell", "cmd", "appops", "set", debugApplicationId, "SYSTEM_ALERT_WINDOW", "allow"))
+                        isIgnoreExitValue = true
+                    }
+                }
+                project.exec {
+                    commandLine(adb + listOf("shell", "am", "force-stop", debugApplicationId))
+                    isIgnoreExitValue = true
+                }
+                val relaunchOutput = ByteArrayOutputStream()
+                val relaunchResult = project.exec {
+                    commandLine(adb + listOf("shell", "am", "start", "-W", "-n", "$debugApplicationId/com.github.mikeseger.wvclock.MainActivity"))
+                    isIgnoreExitValue = true
+                    standardOutput = relaunchOutput
+                    errorOutput = relaunchOutput
+                }
+                val relaunchText = relaunchOutput.toString().trim()
+                if (relaunchResult.exitValue != 0 || relaunchText.contains("Error", ignoreCase = true)) {
+                    val reason = relaunchText.ifEmpty { "relaunch after permission grant failed" }
+                    logger.warn("Relaunch failed on $serial: $reason")
+                    failed += serial to reason
+                    return@forEach
+                }
             }
 
             successful += serial

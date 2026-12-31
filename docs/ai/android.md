@@ -11,6 +11,7 @@
 - Serves the bundled web assets over HTTP on port 8765.
 - Mirrors localStorage state from the web UI to remote browsers via /api/state and /api/events.
 - Exposes battery automation endpoints and logs, plus discovery/sync features for other clocks.
+- WatchdogService (`:watchdog` process) probes `127.0.0.1:8765` every 30 s and relaunches MainActivity when the main process is gone (e.g. killed by a WebView provider update); on PowerVR devices (SM-T220) it also restarts the main process every 25 min to reset the CBUF counter. Requires `SYSTEM_ALERT_WINDOW` (granted by `deployToDevice`) and MIUI custom appops on Redmi.
 
 ## Key symbols
 - MainActivity.onCreate: starts the server and configures the WebView.

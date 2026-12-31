@@ -116,7 +116,7 @@ class MainActivity : Activity() {
     // (the kernel driver tracks CBUF budget per OS PID).
     private val restartReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            Log.w(TAG, "restartReceiver: killing main process for PowerVR CBUF reset (wasAsleep=$isAsleep)")
+            Log.w(TAG, "restartReceiver: killing main process for watchdog restart (wasAsleep=$isAsleep)")
             // Persist sleep state so the fresh process can restore it.
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -221,12 +221,11 @@ class MainActivity : Activity() {
                         Log.e(TAG, "Error parsing initial state json", e)
                     }
 
-                    // Restore sleep state persisted by the watchdog kill receiver.
+                    // Restore sleep state persisted before a process restart.
                     // A touch will wake the clock immediately via dispatchTouchEvent.
                     val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     if (prefs.getBoolean(PREFS_KEY_WAS_ASLEEP, false)) {
-                        Log.w(TAG, "onPageFinished: restoring sleep state after watchdog restart")
-                        prefs.edit().remove(PREFS_KEY_WAS_ASLEEP).apply()
+                        Log.w(TAG, "onPageFinished: restoring sleep state after process restart")
                         sleepScreen()
                     } else {
                         resetSleepTimer()
@@ -258,9 +257,9 @@ class MainActivity : Activity() {
 
         startServer()
 
-        // Start the PowerVR CBUF watchdog in a background thread so GPU
+        // Start the watchdog in a background thread so GPU
         // detection (EGL probe) doesn't block the main thread.
-        Thread { startPvrWatchdogIfNeeded() }.start()
+        Thread { startWatchdogIfNeeded() }.start()
 
         webView.loadUrl(homeUrl())
 
@@ -746,6 +745,8 @@ class MainActivity : Activity() {
 
                 isAsleep = false
                 server?.isScreenAsleep = false
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putBoolean(PREFS_KEY_WAS_ASLEEP, false).apply()
                 resetSleepTimer()
 
                 applyImmersive()
@@ -766,6 +767,8 @@ class MainActivity : Activity() {
 
                 isAsleep = true
                 server?.isScreenAsleep = true
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putBoolean(PREFS_KEY_WAS_ASLEEP, true).apply()
                 handler.removeCallbacks(sleepRunnable)
 
                 // Set backlight to zero while keeping FLAG_KEEP_SCREEN_ON.
@@ -889,49 +892,53 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------------ GPU watchdog
+    // ------------------------------------------------------------------ GPU / liveness watchdog
 
     /**
      * Queries GL_RENDERER via a short-lived EGL pbuffer context (no CBUF cost
-     * because it's immediately destroyed) and starts WatchdogService only on
-     * PowerVR hardware.  Must be called off the main thread.
+     * because it's immediately destroyed) so WatchdogService knows whether to
+     * run the 25-min PowerVR CBUF reset cycle in addition to liveness checks.
+     * Must be called off the main thread.
      */
-    private fun startPvrWatchdogIfNeeded() {
+    private fun startWatchdogIfNeeded() {
         if (isPowerVRGpu()) {
             isPowerVR = true
-            Log.w(TAG, "PowerVR GPU detected — CBUF watchdog needed")
-            runOnUiThread { maybeStartWatchdog() }
+            Log.w(TAG, "PowerVR GPU detected — CBUF watchdog restart enabled")
+        } else {
+            Log.w(TAG, "Non-PowerVR GPU — liveness watchdog only")
         }
+        runOnUiThread { maybeStartWatchdog() }
     }
 
     /**
-     * Starts WatchdogService if PowerVR is detected AND SYSTEM_ALERT_WINDOW
-     * is granted.  If permission is missing, opens the system settings page
-     * for the user to grant it.  Safe to call from onResume() — it picks up
-     * the permission after the user returns from the settings screen.
+     * Starts WatchdogService once SYSTEM_ALERT_WINDOW is granted.  If permission
+     * is missing, shows a one-time prompt.  Safe to call from onResume() — it
+     * picks up the permission after the user returns from the settings screen.
      */
     private fun maybeStartWatchdog() {
-        if (!isPowerVR) return
         if (Settings.canDrawOverlays(this)) {
-            Log.w(TAG, "PowerVR watchdog: overlay permission granted — starting service")
-            startService(Intent(this, WatchdogService::class.java))
+            Log.w(TAG, "Watchdog: overlay permission granted — starting service (powerVr=$isPowerVR)")
+            startService(
+                Intent(this, WatchdogService::class.java)
+                    .putExtra(WatchdogService.EXTRA_IS_POWERVR, isPowerVR)
+            )
         } else {
             // Permission not yet granted.  Show a one-time notification that
             // deeplinks to the Settings page — the clock stays visible and
             // fully functional; the user can grant it at their convenience.
-            // Without it the watchdog simply won't run, and the 30-min JS
-            // reload (watchdog B4) remains as a partial safety net.
+            // Without it the watchdog cannot relaunch the clock after a
+            // WebView update or other non-user kill.
             val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (!prefs.getBoolean(PREFS_KEY_OVERLAY_PROMPTED, false)) {
                 prefs.edit().putBoolean(PREFS_KEY_OVERLAY_PROMPTED, true).apply()
-                Log.w(TAG, "PowerVR watchdog: SYSTEM_ALERT_WINDOW not granted — showing one-time prompt")
+                Log.w(TAG, "Watchdog: SYSTEM_ALERT_WINDOW not granted — showing one-time prompt")
                 Toast.makeText(
                     this,
-                    "To prevent GPU crashes: Settings → Apps → WV Clock → Appear on top → Allow",
+                    "To auto-restart the clock: Settings → Apps → WV Clock → Appear on top → Allow",
                     Toast.LENGTH_LONG
                 ).show()
             } else {
-                Log.w(TAG, "PowerVR watchdog: SYSTEM_ALERT_WINDOW not granted (prompt already shown)")
+                Log.w(TAG, "Watchdog: SYSTEM_ALERT_WINDOW not granted (prompt already shown)")
             }
         }
     }
