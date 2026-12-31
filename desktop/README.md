@@ -7,7 +7,7 @@ This directory contains the desktop wrapper for the 7-Segment Screen Clock, buil
 ## Getting Started
 
 ### 1. Prerequisites
-Ensure you have [Node.js](https://nodejs.org/) (Version 18 or higher recommended) installed.
+Ensure you have [Node.js](https://nodejs.org/) (Version 22.12 or higher recommended) installed.
 
 ### 2. Install Dependencies
 Navigate to the `desktop` directory and install the necessary npm packages:
@@ -37,6 +37,12 @@ npm run package
 This compiles, bundles, and outputs a native executable app (e.g., a `.app` bundle and inside a `.dmg` installer or zip depending on default configuration) within a new `dist/` folder:
 - **Location**: `desktop/dist/`
 - **Output**: `7-segment-screen-clock-desktop-1.0.0.dmg` and `7-segment-screen-clock-desktop.app`
+
+### Build and Install into /Applications
+To build and replace `/Applications/7-Segment Clock.app` in one step:
+```bash
+npm run package:install
+```
 
 ### Advanced macOS Package Constraints
 If you want to package specifically for macOS architectures:

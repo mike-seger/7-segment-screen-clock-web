@@ -13,6 +13,7 @@
 - Install dependencies: `cd desktop && npm install`
 - Start app: `cd desktop && npm start`
 - Package mac app: `cd desktop && npm run package:mac`
+- Build and install mac app into `/Applications`: `cd desktop && npm run package:install`
 
 ## Notes
 - Build outputs are generated in [mobile/wv-clock/app/build/](../../mobile/wv-clock/app/build) and [desktop/dist/](../../desktop/dist) when packaging.

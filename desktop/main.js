@@ -3,7 +3,6 @@ const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const dgram = require('dgram');
-const ip = require('ip');
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -469,7 +468,19 @@ let mainWindow;
 const EXPRESS_PORT = 8080;
 const UDP_PORT = 8766;
 const MULTICAST_ADDR = '255.255.255.255';
-const HOST_IP = ip.address();
+
+function getHostIp() {
+  const interfaces = os.networkInterfaces();
+  for (const entries of Object.values(interfaces)) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (entry && entry.family === 'IPv4' && !entry.internal && entry.address) return entry.address;
+    }
+  }
+  return '127.0.0.1';
+}
+
+const HOST_IP = getHostIp();
 const HOST_MAC = getMacForIp(HOST_IP);
 
 // Memory store for discovered clocks: { url: { name, url, lastSeen, battery, milliWatts, isAsleep, ipAddress, macAddress } }

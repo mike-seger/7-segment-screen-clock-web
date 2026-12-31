@@ -6,7 +6,8 @@
   "scripts": {
     "start": "electron .",
     "package": "electron-builder",
-    "package:mac": "electron-builder --mac"
+    "package:mac": "electron-builder --mac",
+    "package:install": "bash scripts/package-install.sh"
   },
   "build": {
     "electronDist": "node_modules/electron/dist",
@@ -25,7 +26,9 @@
       {
         "from": "../web",
         "to": "web",
-        "filter": ["**/*"]
+        "filter": [
+          "**/*"
+        ]
       },
       {
         "from": "../mobile/wv-clock/app/src/main/assets/remote-bridge.js",
@@ -42,18 +45,24 @@
       "target": [
         {
           "target": "dmg",
-          "arch": ["arm64"]
+          "arch": [
+            "arm64"
+          ]
         }
       ]
     }
   },
   "dependencies": {
     "cors": "^2.8.5",
-    "express": "^4.19.2",
-    "ip": "^1.1.9"
+    "express": "^4.19.2"
   },
   "devDependencies": {
-    "electron": "^31.0.0",
-    "electron-builder": "^24.13.3"
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0"
+  },
+  "overrides": {
+    "minimatch@>=7": "11.0.31",
+    "semver@>=7": "7.8.6",
+    "tar@>=7": "8.2.3"
   }
 }
