@@ -14,6 +14,7 @@
 - Start app: `cd desktop && npm start`
 - Package mac app: `cd desktop && npm run package:mac`
 - Build and install mac app into `/Applications`: `cd desktop && npm run package:install`
+- Icon: `desktop/build/icon.icns` is generated from `web/icon.svg` on every package run (`desktop/scripts/generate-icon.sh`, requires `rsvg-convert` and macOS `iconutil`)
 
 ## Notes
 - Build outputs are generated in [mobile/wv-clock/app/build/](../../mobile/wv-clock/app/build) and [desktop/dist/](../../desktop/dist) when packaging.

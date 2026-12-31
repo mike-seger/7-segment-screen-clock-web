@@ -44,6 +44,11 @@ To build and replace `/Applications/7-Segment Clock.app` in one step:
 npm run package:install
 ```
 
+> **Icon:** Every `npm run package` / `package:mac` / `package:install` regenerates
+> `build/icon.icns` from [`../web/icon.svg`](../web/icon.svg) (green glyph on a
+> rounded black square) via [`scripts/generate-icon.sh`](scripts/generate-icon.sh).
+> This requires macOS `iconutil` and `rsvg-convert` (`brew install librsvg`).
+
 ### Advanced macOS Package Constraints
 If you want to package specifically for macOS architectures:
 * **Intel Macs**:
